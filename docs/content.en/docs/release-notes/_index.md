@@ -11,6 +11,7 @@ Information about release notes of INFINI Agent is provided here.
 ### ❌ Breaking changes  
 ### 🚀 Features  
 ### 🐛 Bug fix  
+- fix: Prevent the logs processor from leaking goroutines and file descriptors when file collection stops before reaching the end of a file.
 ### ✈️ Improvements  
 
 

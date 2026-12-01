@@ -57,7 +57,14 @@ func NewFileDetector(rootPath string, patterns []*Pattern) *FileDetector {
 
 func (w *FileDetector) Detect(ctx context.Context) {
 	defer func() {
-		w.events <- doneEvent()
+		// the consumer stops draining as soon as the pipeline is
+		// canceled; unguarded, this send would park the goroutine on the
+		// unbuffered channel forever. Dropping the done event is safe:
+		// the consumer leaves on ctx as well (see EventCtx)
+		select {
+		case <-ctx.Done():
+		case w.events <- doneEvent():
+		}
 	}()
 
 	if len(w.patterns) == 0 {
@@ -67,6 +74,17 @@ func (w *FileDetector) Detect(ctx context.Context) {
 	err := filepath.Walk(w.root, func(path string, info os.FileInfo, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if err != nil {
+			// Walk reports a root it cannot stat (typo in logs_path,
+			// volume not mounted yet, permissions) as a nil-info
+			// callback: stop and let Walk surface the real error instead
+			// of a bare "missing file info"; an entry deeper in the tree
+			// that vanished or cannot be read is skipped
+			if path == w.root {
+				return err
+			}
+			return nil
 		}
 		if info == nil {
 			log.Warnf("missing file info for path [%s]", path)
@@ -86,7 +104,8 @@ func (w *FileDetector) Detect(ctx context.Context) {
 		}
 		return nil
 	})
-	if err != nil {
+	if err != nil && ctx.Err() == nil {
+		// a canceled scan aborts the walk on purpose, not a failure
 		log.Errorf("failed to walk logs under [%s], err: %v", w.root, err)
 	}
 
@@ -156,6 +175,19 @@ func (w *FileDetector) judgeEvent(ctx context.Context, path string, info os.File
 
 func (w *FileDetector) Event() FSEvent {
 	return <-w.events
+}
+
+// EventCtx blocks until the detector produces its next event, or until
+// ctx is done -- in which case a done event is returned, so the caller's
+// drain loop terminates instead of waiting for a detector that already
+// stopped (it drops its own done event once its ctx is done).
+func (w *FileDetector) EventCtx(ctx context.Context) FSEvent {
+	select {
+	case <-ctx.Done():
+		return doneEvent()
+	case ev := <-w.events:
+		return ev
+	}
 }
 
 func createEvent(path string, fi os.FileInfo, pattern *Pattern, state FileState) FSEvent {

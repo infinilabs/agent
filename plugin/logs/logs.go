@@ -128,7 +128,7 @@ func NewFromConfig(cfg Config) (pipeline.Processor, error) {
 	}
 	p := &LogsProcessor{
 		cfg:     cfg,
-		watcher: NewFileDetector(cfg.LogsPath, cfg.Patterns),
+		watcher: NewFileDetector(cfg.LogsPath, patterns),
 		emit:    emit,
 	}
 
@@ -176,9 +176,11 @@ func (p *LogsProcessor) Process(c *pipeline.Context) error {
 		if first {
 			first = false
 		}
-		// drain all pending events of this scan before the next walk
+		// drain all pending events of this scan before the next walk; the
+		// ctx-aware receive also ends the loop when the detector dropped
+		// its done event because the pipeline was canceled mid-walk
 		for !c.IsCanceled() {
-			fsEvent := p.watcher.Event()
+			fsEvent := p.watcher.EventCtx(c)
 			if fsEvent.Op == OpDone {
 				break
 			}
@@ -237,6 +239,10 @@ func (p *LogsProcessor) ReadJsonLogs(event FSEvent, c *pipeline.Context) {
 		log.Errorf("failed to initialize harvester, err: %v", err)
 		return
 	}
+	// the reader chain owns the multiline timeout worker goroutine and
+	// the open file; only Close() ever ends either, whichever way the
+	// read loop below exits (EOF, cancel, delivery failure)
+	defer func() { _ = h.Close() }()
 	r, err := h.NewJsonFileReader("^{", false)
 	if err != nil {
 		log.Errorf("failed to initialize json file reader, err: %v", err)
@@ -278,6 +284,8 @@ func (p *LogsProcessor) ReadPlainTextLogs(event FSEvent, c *pipeline.Context) {
 		log.Errorf("failed to initialize harvester, err: %v", err)
 		return
 	}
+	// see ReadJsonLogs: the chain must be closed on every exit path
+	defer func() { _ = h.Close() }()
 	r, err := h.NewLogFileReader("", false)
 	if err != nil {
 		log.Errorf("failed to initialize log file reader, err: %v", err)
@@ -320,6 +328,8 @@ func (p *LogsProcessor) ReadMultilineLogs(event FSEvent, c *pipeline.Context) {
 		log.Errorf("failed to initialize harvester, err: %v", err)
 		return
 	}
+	// see ReadJsonLogs: the chain must be closed on every exit path
+	defer func() { _ = h.Close() }()
 	r, err := h.NewLogFileReader(event.Pattern.LinePattern, false)
 	if err != nil {
 		log.Errorf("failed to initialize log file reader, err: %v", err)

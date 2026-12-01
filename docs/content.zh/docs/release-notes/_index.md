@@ -12,6 +12,7 @@ title: "版本历史"
 ### ❌ Breaking changes  
 ### 🚀 Features  
 ### 🐛 Bug fix  
+- fix: 修复日志采集在未读到文件末尾就停止（投递失败、流水线取消）时泄漏 goroutine 和文件描述符的问题。
 ### ✈️ Improvements  
 
 ## 1.33.0 (2026-10-22)
