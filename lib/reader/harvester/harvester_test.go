@@ -5,11 +5,15 @@
 package harvester
 
 import (
+	"bytes"
+	"compress/gzip"
+	"errors"
 	"fmt"
 	"infini.sh/agent/lib/reader"
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -145,4 +149,65 @@ func TestReader(t *testing.T) {
 	// Use t.Run if you want to have subtests, otherwise direct call is fine
 	// t.Run("ReadJsonFile", testReadJsonData)
 	testReadJsonData(t) // Directly call the test function
+}
+
+// TestHarvesterCloseReleasesFile verifies Close() releases the raw file
+// on every path. The reader chain closes a plain file itself, but
+// gzip.Reader.Close never closes the stream underneath it, so a .gz
+// harvester relies on Close() doing it -- and with no reader attached
+// (New*FileReader failed half-way) there is no chain to do it at all.
+func TestHarvesterCloseReleasesFile(t *testing.T) {
+	cases := []struct {
+		name   string
+		gzip   bool
+		attach bool
+	}{
+		{name: "plain file", attach: true},
+		{name: "gzip file", gzip: true, attach: true},
+		{name: "no reader attached"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			content := []byte("line one\nline two\n")
+			path := filepath.Join(t.TempDir(), "app.log")
+			if tc.gzip {
+				var buf bytes.Buffer
+				zw := gzip.NewWriter(&buf)
+				if _, err := zw.Write(content); err != nil {
+					t.Fatal(err)
+				}
+				if err := zw.Close(); err != nil {
+					t.Fatal(err)
+				}
+				path, content = path+".gz", buf.Bytes()
+			}
+			if err := os.WriteFile(path, content, 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			h, err := NewHarvester(path, 0)
+			if err != nil {
+				t.Fatalf("NewHarvester: %v", err)
+			}
+			if tc.attach {
+				r, err := h.NewLogFileReader("", false)
+				if err != nil {
+					t.Fatalf("NewLogFileReader: %v", err)
+				}
+				if _, err := r.Next(); err != nil {
+					t.Fatalf("first read: %v", err)
+				}
+			}
+			if err := h.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			// h is still referenced here, so its file cannot have been
+			// finalized: a descriptor still open at this point is one
+			// Close() failed to release
+			if _, err := h.file.Stat(); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("raw file still open after Close: stat err = %v", err)
+			}
+		})
+	}
 }

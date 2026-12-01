@@ -162,16 +162,21 @@ func (h *Harvester) NewLogFileReader(pattern string, showLineNumber bool) (reade
 	return h.reader, nil
 }
 
-// Close releases the reader chain: it stops the multiline timeout
-// reader's worker goroutine and closes the underlying file. When no
-// reader was ever attached (New*FileReader failed half-way) the raw
-// file is still open and is closed here instead.
+// Close releases the reader chain and the file behind it: it stops the
+// multiline timeout reader's worker goroutine and closes the underlying
+// file. The chain closes a plain file itself, but two cases leave the
+// file open, so it is closed here: no reader was ever attached
+// (New*FileReader failed half-way), or the source is a gzip stream --
+// gzip.Reader.Close never closes the stream underneath it.
 func (h *Harvester) Close() error {
+	var err error
 	if h.reader != nil {
-		return h.reader.Close()
+		err = h.reader.Close()
 	}
-	if h.file != nil {
-		return h.file.Close()
+	if h.file != nil && (h.reader == nil || h.gzipWrapped) {
+		if cerr := h.file.Close(); err == nil {
+			err = cerr
+		}
 	}
-	return nil
+	return err
 }
