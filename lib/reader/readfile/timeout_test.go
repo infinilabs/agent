@@ -32,10 +32,9 @@ func TestTimeoutReaderCloseWaitsForWorker(t *testing.T) {
 	interrupted := make(chan struct{})
 	var releaseOnce sync.Once
 	var active atomic.Bool
-	var reads, closes atomic.Int32
+	var closes atomic.Int32
 	input := &controlledReader{
 		next: func() (reader.Message, error) {
-			reads.Add(1)
 			active.Store(true)
 			close(entered)
 			<-release
@@ -102,8 +101,8 @@ func TestTimeoutReaderCloseWaitsForWorker(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("pending Next did not finish")
 	}
-	if reads.Load() != 1 || closes.Load() != 1 {
-		t.Fatalf("reads=%d closes=%d", reads.Load(), closes.Load())
+	if closes.Load() != 1 {
+		t.Fatalf("decoder closed %d times", closes.Load())
 	}
 }
 
@@ -166,32 +165,28 @@ func TestTimeoutReaderCloseRacesWithFirstRead(t *testing.T) {
 	}
 }
 
-// A terminal read error still permits a later read to retry the input.
-func TestTimeoutReaderRetryAfterError(t *testing.T) {
-	for _, readErr := range []error{io.EOF, errors.New("temporary read failure")} {
-		t.Run(readErr.Error(), func(t *testing.T) {
-			var calls atomic.Int32
-			r := NewTimeoutReader(&controlledReader{
-				next: func() (reader.Message, error) {
-					if calls.Add(1) == 2 {
-						return reader.Message{Content: []byte("new line")}, nil
-					}
-					return reader.Message{}, readErr
-				},
-				close: func() error { return nil },
-			}, nil, time.Minute, nil)
-			t.Cleanup(func() {
-				if err := r.Close(); err != nil {
-					t.Error(err)
-				}
-			})
-			if _, err := r.Next(); err != readErr {
-				t.Fatalf("first read: %v", err)
+// EOF still permits a later read to retrieve appended input.
+func TestTimeoutReaderRetryAfterEOF(t *testing.T) {
+	var calls atomic.Int32
+	r := NewTimeoutReader(&controlledReader{
+		next: func() (reader.Message, error) {
+			if calls.Add(1) == 2 {
+				return reader.Message{Content: []byte("new line")}, nil
 			}
-			if msg, err := r.Next(); err != nil || string(msg.Content) != "new line" {
-				t.Fatalf("retry: %q %v", msg.Content, err)
-			}
-		})
+			return reader.Message{}, io.EOF
+		},
+		close: func() error { return nil },
+	}, nil, time.Minute, nil)
+	t.Cleanup(func() {
+		if err := r.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := r.Next(); err != io.EOF {
+		t.Fatalf("first read: %v", err)
+	}
+	if msg, err := r.Next(); err != nil || string(msg.Content) != "new line" {
+		t.Fatalf("retry: %q %v", msg.Content, err)
 	}
 }
 

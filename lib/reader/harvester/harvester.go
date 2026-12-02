@@ -29,10 +29,6 @@ type Harvester struct {
 	fileCloseErr  error
 	config        Config
 	offset        int64
-	// gzipWrapped: the file is a rotated .gz archive — immutable, always
-	// read from the start of the DECOMPRESSED stream (offsets into it are
-	// not comparable across runs, so state tracking is mtime-based only).
-	gzipWrapped bool
 	// src is the reading source (raw file or gzip-decompressed stream).
 	src io.ReadCloser
 
@@ -69,7 +65,6 @@ func NewHarvester(path string, offset int64) (*Harvester, error) {
 			return nil, fwerrors.Errorf("failed to open gzip file(%s),%v", path, zerr)
 		}
 		src = zr
-		h.gzipWrapped = true
 		h.offset = 0
 	} else if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		_ = f.Close()
