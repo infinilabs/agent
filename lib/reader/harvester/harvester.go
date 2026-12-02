@@ -6,10 +6,12 @@ package harvester
 
 import (
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"infini.sh/agent/lib/reader"
 	"infini.sh/agent/lib/reader/linenumber"
@@ -17,14 +19,16 @@ import (
 	"infini.sh/agent/lib/reader/readfile"
 	"infini.sh/agent/lib/reader/readfile/encoding"
 	"infini.sh/agent/lib/reader/readjson"
-	"infini.sh/framework/core/errors"
+	fwerrors "infini.sh/framework/core/errors"
 )
 
 type Harvester struct {
-	reader reader.Reader
-	file   *os.File
-	config Config
-	offset int64
+	reader        reader.Reader
+	file          *os.File
+	fileCloseOnce sync.Once
+	fileCloseErr  error
+	config        Config
+	offset        int64
 	// gzipWrapped: the file is a rotated .gz archive — immutable, always
 	// read from the start of the DECOMPRESSED stream (offsets into it are
 	// not comparable across runs, so state tracking is mtime-based only).
@@ -45,7 +49,7 @@ func IsGzipFile(path string) bool {
 func NewHarvester(path string, offset int64) (*Harvester, error) {
 	f, err := readOpen(path)
 	if f == nil || err != nil {
-		return nil, errors.Errorf("failed to open file(%s),%v", path, err)
+		return nil, fwerrors.Errorf("failed to open file(%s),%v", path, err)
 	}
 	h := &Harvester{
 		file:   f,
@@ -55,12 +59,14 @@ func NewHarvester(path string, offset int64) (*Harvester, error) {
 	// Reading source: the raw file, or its decompressed stream for rotated
 	// .gz archives (immutable — always from the start, offsets in the
 	// decompressed stream are not comparable across runs).
-	src := io.ReadCloser(f)
+	// Harvester owns the file. The decoder chain closes its own state only
+	// after the timeout worker exits; closeFile separately interrupts input.
+	src := io.NopCloser(f)
 	if IsGzipFile(path) {
 		zr, zerr := gzip.NewReader(f)
 		if zerr != nil {
 			_ = f.Close()
-			return nil, errors.Errorf("failed to open gzip file(%s),%v", path, zerr)
+			return nil, fwerrors.Errorf("failed to open gzip file(%s),%v", path, zerr)
 		}
 		src = zr
 		h.gzipWrapped = true
@@ -113,7 +119,7 @@ func (h *Harvester) NewJsonFileReader(pattern string, showLineNumber bool) (read
 	//r = readfile.NewStripNewline(r, h.config.LineTerminator)
 
 	h.config.Multiline = multiline.DefaultConfig(pattern)
-	r, err = multiline.New(r, "", h.config.MaxBytes, h.config.Multiline)
+	r, err = multiline.New(r, "", h.config.MaxBytes, h.config.Multiline, h.closeFile)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +154,7 @@ func (h *Harvester) NewLogFileReader(pattern string, showLineNumber bool) (reade
 	//r = readfile.NewStripNewline(r, h.config.LineTerminator)
 
 	h.config.Multiline = multiline.DefaultConfig(pattern)
-	r, err = multiline.New(r, "", h.config.MaxBytes, h.config.Multiline)
+	r, err = multiline.New(r, "", h.config.MaxBytes, h.config.Multiline, h.closeFile)
 	if err != nil {
 		return nil, err
 	}
@@ -162,21 +168,30 @@ func (h *Harvester) NewLogFileReader(pattern string, showLineNumber bool) (reade
 	return h.reader, nil
 }
 
-// Close releases the reader chain and the file behind it: it stops the
-// multiline timeout reader's worker goroutine and closes the underlying
-// file. The chain closes a plain file itself, but two cases leave the
-// file open, so it is closed here: no reader was ever attached
-// (New*FileReader failed half-way), or the source is a gzip stream --
-// gzip.Reader.Close never closes the stream underneath it.
+// Close joins the timeout worker before releasing decoder state. The file
+// is also released when reader construction failed before attaching a chain.
 func (h *Harvester) Close() error {
 	var err error
 	if h.reader != nil {
 		err = h.reader.Close()
+	} else if h.src != nil {
+		err = h.src.Close()
 	}
-	if h.file != nil && (h.reader == nil || h.gzipWrapped) {
-		if cerr := h.file.Close(); err == nil {
-			err = cerr
+	fileErr := h.closeFile()
+	if fileErr == nil && errors.Is(err, os.ErrClosed) {
+		// A successful input interruption can leave its error in the gzip
+		// decoder. The worker has already exited, so shutdown is complete.
+		err = nil
+	}
+	return errors.Join(err, fileErr)
+}
+
+// Helper function to release Harvester's file once for interruption and cleanup.
+func (h *Harvester) closeFile() error {
+	h.fileCloseOnce.Do(func() {
+		if h.file != nil {
+			h.fileCloseErr = h.file.Close()
 		}
-	}
-	return err
+	})
+	return h.fileCloseErr
 }

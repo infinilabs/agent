@@ -19,9 +19,11 @@ package readfile
 
 import (
 	"errors"
-	"infini.sh/agent/lib/reader"
 	"io"
+	"sync"
 	"time"
+
+	"infini.sh/agent/lib/reader"
 )
 
 var (
@@ -31,12 +33,18 @@ var (
 // TimeoutReader will signal some configurable timeout error if no
 // new line can be returned in time.
 type TimeoutReader struct {
-	reader  reader.Reader
-	timeout time.Duration
-	signal  error
-	running bool
-	ch      chan lineMessage
-	done    chan struct{}
+	reader    reader.Reader
+	timeout   time.Duration
+	signal    error
+	interrupt func() error
+	mu        sync.Mutex
+	running   bool
+	closed    bool
+	workers   sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
+	ch        chan lineMessage
+	done      chan struct{}
 }
 
 type lineMessage struct {
@@ -44,31 +52,48 @@ type lineMessage struct {
 	err  error
 }
 
-// NewTimeoutReader returns a new timeout reader from an input line reader.
-func NewTimeoutReader(reader reader.Reader, signal error, t time.Duration) *TimeoutReader {
+// NewTimeoutReader wraps a line reader with a timeout and joined shutdown.
+//
+// interrupt must safely unblock input during Next without touching decoder state.
+// With a nil interrupt, Close waits for the current read to return on its own.
+func NewTimeoutReader(reader reader.Reader, signal error, t time.Duration, interrupt func() error) *TimeoutReader {
 	if signal == nil {
 		signal = errTimeout
 	}
 
 	return &TimeoutReader{
-		reader:  reader,
-		signal:  signal,
-		timeout: t,
-		ch:      make(chan lineMessage, 1),
-		done:    make(chan struct{}),
+		reader:    reader,
+		signal:    signal,
+		timeout:   t,
+		interrupt: interrupt,
+		ch:        make(chan lineMessage, 1),
+		done:      make(chan struct{}),
 	}
 }
 
 // Next returns the next line. If no line was returned before timeout, the
 // configured timeout error is returned.
-// For handline timeouts a goroutine is started for reading lines from
-// configured line reader. Only when underlying reader returns an error, the
-// goroutine will be finished.
+// One consumer calls Next. Close can run concurrently with that consumer.
 func (r *TimeoutReader) Next() (reader.Message, error) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return reader.Message{}, io.EOF
+	}
 	if !r.running {
 		r.running = true
+		r.workers.Add(1)
 		go func() {
+			defer r.workers.Done()
 			for {
+				// Read admission and shutdown share the same lock. Close joins
+				// every admitted read before it releases the decoder.
+				r.mu.Lock()
+				if r.closed {
+					r.mu.Unlock()
+					return
+				}
+				r.mu.Unlock()
 				message, err := r.reader.Next()
 				select {
 				case <-r.done:
@@ -81,13 +106,19 @@ func (r *TimeoutReader) Next() (reader.Message, error) {
 			}
 		}()
 	}
+	r.mu.Unlock()
 	timer := time.NewTimer(r.timeout)
+	defer timer.Stop()
 	select {
 	case msg := <-r.ch:
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.closed {
+			return reader.Message{}, io.EOF
+		}
 		if msg.err != nil {
 			r.running = false
 		}
-		timer.Stop()
 		return msg.line, msg.err
 	case <-timer.C:
 		return reader.Message{}, r.signal
@@ -96,8 +127,20 @@ func (r *TimeoutReader) Next() (reader.Message, error) {
 	}
 }
 
+// Close stops new reads, interrupts input, and joins workers before closing
+// the decoder. Concurrent and repeated calls return the same result.
 func (r *TimeoutReader) Close() error {
-	close(r.done)
-
-	return r.reader.Close()
+	r.closeOnce.Do(func() {
+		r.mu.Lock()
+		r.closed = true
+		close(r.done)
+		r.mu.Unlock()
+		var interruptErr error
+		if r.interrupt != nil {
+			interruptErr = r.interrupt()
+		}
+		r.workers.Wait()
+		r.closeErr = errors.Join(interruptErr, r.reader.Close())
+	})
+	return r.closeErr
 }

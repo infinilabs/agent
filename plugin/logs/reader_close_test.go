@@ -6,6 +6,7 @@ package logs
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"os"
@@ -161,6 +162,68 @@ func TestReadLogsReleaseReaderOnAbnormalExit(t *testing.T) {
 			// the worker exits asynchronously once Close() signals it
 			if got := waitTimeoutReaderGoroutines(base, 2*time.Second); got != base {
 				t.Fatalf("reader leaked: %d multiline timeout worker goroutines still alive (want %d)", got-base, base)
+			}
+		})
+	}
+}
+
+// Gzip read-ahead must exit before failed delivery or cancellation closes the decoder.
+func TestReadGzipLogsReleaseActiveReader(t *testing.T) {
+	registerMemKV()
+	var content bytes.Buffer
+	compressed := gzip.NewWriter(&content)
+	if _, err := compressed.Write([]byte("one\ntwo\nthree\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := compressed.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// The short records reach the shipper while the worker reads the long
+	// next record, which spans many decompressor input blocks.
+	if _, err := compressed.Write(bytes.Repeat([]byte("abcdefg"), 500000)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := compressed.Write([]byte("\nlast\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := compressed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "app.log.gz")
+	if err := os.WriteFile(path, content.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"delivery failure", "cancellation"} {
+		t.Run(mode, func(t *testing.T) {
+			for i := 0; i < 20; i++ {
+				ctx, cancel := context.WithCancel(context.Background())
+				deliveries := 0
+				p := &LogsProcessor{emit: &emitter{
+					shipMode:  true,
+					batchSize: 1,
+					shipper: &hookShipper{onShip: func() error {
+						deliveries++
+						runtime.Gosched()
+						if mode == "cancellation" {
+							cancel()
+							return nil
+						}
+						return errors.New("gateway unreachable")
+					}},
+				}}
+				workers := countTimeoutReaderGoroutines()
+				p.ReadPlainTextLogs(FSEvent{Pattern: &Pattern{Type: FileTypeText}, Path: path, Info: info}, &pipeline.Context{Context: ctx})
+				cancel()
+				if deliveries == 0 {
+					t.Fatal("read stopped before reaching the shipper")
+				}
+				if got := waitTimeoutReaderGoroutines(workers, 2*time.Second); got != workers {
+					t.Fatalf("read returned with a live worker: before=%d after=%d", workers, got)
+				}
 			}
 		})
 	}

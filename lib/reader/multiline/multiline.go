@@ -23,20 +23,22 @@ import (
 )
 
 // New creates a new multi-line reader combining stream of
-// line events into stream of multi-line events.
+// line events into stream of multi-line events. interrupt releases blocked
+// input before a timeout worker is joined and its decoder is closed.
 func New(
 	r reader.Reader,
 	separator string,
 	maxBytes int,
 	config *Config,
+	interrupt func() error,
 ) (reader.Reader, error) {
 	switch config.Type {
 	case patternMode:
-		return newMultilinePatternReader(r, separator, maxBytes, config)
+		return newMultilinePatternReader(r, separator, maxBytes, config, interrupt)
 	case countMode:
 		return newMultilineCountReader(r, separator, maxBytes, config)
 	case whilePatternMode:
-		return newMultilineWhilePatternReader(r, separator, maxBytes, config)
+		return newMultilineWhilePatternReader(r, separator, maxBytes, config, interrupt)
 	default:
 		return nil, fmt.Errorf("unknown multiline type %d", config.Type)
 	}

@@ -68,6 +68,7 @@ func newMultilinePatternReader(
 	separator string,
 	maxBytes int,
 	config *Config,
+	interrupt func() error,
 ) (reader.Reader, error) {
 
 	matcher, err := setupPatternMatcher(config)
@@ -86,7 +87,7 @@ func newMultilinePatternReader(
 	}
 
 	if tout > 0 {
-		r = readfile.NewTimeoutReader(r, sigMultilineTimeout, tout)
+		r = readfile.NewTimeoutReader(r, sigMultilineTimeout, tout, interrupt)
 	}
 
 	pr := &patternReader{

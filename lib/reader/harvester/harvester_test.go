@@ -151,11 +151,7 @@ func TestReader(t *testing.T) {
 	testReadJsonData(t) // Directly call the test function
 }
 
-// TestHarvesterCloseReleasesFile verifies Close() releases the raw file
-// on every path. The reader chain closes a plain file itself, but
-// gzip.Reader.Close never closes the stream underneath it, so a .gz
-// harvester relies on Close() doing it -- and with no reader attached
-// (New*FileReader failed half-way) there is no chain to do it at all.
+// TestHarvesterCloseReleasesFile verifies raw file cleanup with and without an attached reader.
 func TestHarvesterCloseReleasesFile(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -165,6 +161,7 @@ func TestHarvesterCloseReleasesFile(t *testing.T) {
 		{name: "plain file", attach: true},
 		{name: "gzip file", gzip: true, attach: true},
 		{name: "no reader attached"},
+		{name: "gzip without reader", gzip: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
